@@ -93,6 +93,12 @@ grep -qx 'passwordauthentication no' <<<"$EFFECTIVE" || die "Password login is s
 grep -qx 'permitrootlogin no' <<<"$EFFECTIVE" || die "Root login is still enabled"
 systemctl try-reload-or-restart ssh
 
+log "Removing $ADMIN_USER from the lxd group"
+# Membership can amount to root access, and LXD isn't used here.
+if id -nG "$ADMIN_USER" | grep -qw lxd; then
+  gpasswd -d "$ADMIN_USER" lxd
+fi
+
 # --- Firewall ----------------------------------------------------------------
 
 log "Configuring firewall"
