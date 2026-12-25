@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Check scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Pinned to a commit, because a tag can be moved to different code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --severity=warning scripts/*.sh
+
+  backup:
+    name: Back up and restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start a sample app
+        run: |
+          sudo mkdir /opt/sample
+          sudo tee /opt/sample/compose.yaml >/dev/null <<'EOF'
+          services:
+            db:
+              image: postgres:18-alpine
+              environment: { POSTGRES_USER: sample, POSTGRES_DB: sample, POSTGRES_PASSWORD: throwaway }
+              healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sample"], interval: 2s, retries: 30 }
+          EOF
+          cd /opt/sample
+          sudo docker compose up -d --wait
+          sudo docker compose exec -T db psql -U sample -d sample -v ON_ERROR_STOP=1 -c \
+            "CREATE TABLE notes (id int PRIMARY KEY, text text); INSERT INTO notes VALUES (1, 'keep me')"
+
+      - name: Set up the nightly backup
+        run: sudo bash scripts/setup-backup.sh --app sample --db-user sample --db-name sample --reader "$USER"
+
+      - name: The reader can copy backups but not change them
+        run: |
+          file=$(ls /var/backups/postgres/sample/*.dump)
+          head -c 5 "$file" | grep -q PGDMP
+          if rm -f "$file" 2>/dev/null; then echo "The reader could delete a backup"; exit 1; fi
+
+      - name: Lose the data, then restore it
+        working-directory: /opt/sample
+        run: |
+          sudo docker compose exec -T db psql -U sample -d sample -c "DROP TABLE notes"
+          sudo docker compose exec -T db pg_restore -U sample -d sample --clean --if-exists --single-transaction \
+            < "$(ls /var/backups/postgres/sample/*.dump)"
+          sudo docker compose exec -T db psql -U sample -d sample -Atc "SELECT text FROM notes" | grep -qx 'keep me'
+
+      - name: A failed backup is reported and leaves nothing behind
+        run: |
+          (cd /opt/sample && sudo docker compose stop db)
+          if sudo systemctl start backup-postgres-sample.service; then echo "It should have failed"; exit 1; fi
+          test "$(sudo ls -A /var/backups/postgres/sample | wc -l)" -eq 1

@@ -8,6 +8,8 @@ Reusable scripts for setting up and hardening homelab servers.
 |---|---|
 | `scripts/bootstrap.sh` | Sets up, hardens and checks an Ubuntu Server install as a Docker host |
 | `scripts/setup-runner.sh` | Lets GitHub Actions deploy an app to a server, using a restricted runner |
+| `scripts/setup-backup.sh` | Schedules a nightly, tested backup of an app's PostgreSQL database |
+| `scripts/pull-backups.ps1` | Copies those backups to a Windows PC |
 
 ## bootstrap.sh
 
@@ -95,6 +97,41 @@ The app's repo needs:
 - Protection against untrusted pull requests, because a workflow can ask for any runner.
 
 Run the script again after changing the app's deploy script, because the server uses its own installed copy.
+
+## Backups
+
+Run this once per app, on the server:
+
+```bash
+sudo bash scripts/setup-backup.sh --app <app> --db-user <user> --db-name <name> --reader <user>
+```
+
+Every night at 03:00, a systemd timer dumps the database, restores the dump into a throwaway container to prove it works, and saves it in `/var/backups/postgres/<app>`. Backups older than 14 days are deleted. Change these with `--time` and `--keep-days`.
+
+Then copy them somewhere else. On a Windows PC with SSH key access as the `--reader` user:
+
+```powershell
+.\scripts\pull-backups.ps1 -Server <server> -App <app> -Install
+```
+
+This copies new backups to `Backups\<app>` in your home folder every 4 hours, and checks each file against its hash. It fails if the newest backup is over 48 hours old. Results go to `pull.log` in the same folder.
+
+| Task | Command |
+|---|---|
+| Back up now | `sudo systemctl start backup-postgres-<app>` |
+| See the last result | `journalctl -u backup-postgres-<app> -n 20` |
+| See the next run | `systemctl list-timers` |
+
+### Restore
+
+This **replaces the data in the live database** with the backup. From `/opt/<app>` on the server, stop whatever uses the database, then:
+
+```bash
+sudo docker compose exec -T db pg_restore -U <user> -d <name> \
+  --clean --if-exists --single-transaction < <file.dump>
+```
+
+If anything goes wrong, `--single-transaction` leaves the database as it was.
 
 ## Secrets
 
