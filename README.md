@@ -17,9 +17,13 @@ The script checks each step below, shows what is `[OK]` or `[MISSING]`, and asks
 - Enables the firewall and allows inbound SSH only from the subnet you choose.
 - Removes the user from the `lxd` group, which can amount to root access.
 - Makes sure AppArmor is on, ignores network redirects and caps log size.
+- Keeps the clock in sync, including after a VM has been paused.
+- Frees the memory reserved for kernel crash dumps. Remove the `crash_memory` step if you need those.
 - Installs Docker Engine and Docker Compose from Docker's apt repository.
 
 You can run it again at any time. Only missing steps are applied, followed by a second check.
+
+It also shows a `[WARN]` for things it won't change for you: a pending reboot, a wrong clock, a disk over 80% full, and ports open on all addresses. Warnings don't affect the exit code.
 
 ### Requirements
 

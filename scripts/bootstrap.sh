@@ -10,6 +10,8 @@
 #
 # Each step is a pair: check_<step> tests the live system, apply_<step> fixes it.
 # To add a step, write both functions and add a line to STEPS.
+# Problems that need a person to decide are warn_<name> functions, listed in
+# WARNINGS. They print a message if something is wrong, and never change anything.
 #
 # Language SDKs are not installed here. Builds and tests run in containers that
 # bring their own.
@@ -36,9 +38,14 @@ STEPS=(
   "apparmor|AppArmor enabled"
   "sysctl|Network redirects ignored"
   "journald|System log size capped"
+  "clock|Clock sync on, corrects large jumps"
+  "crash_memory|No memory reserved for crash dumps"
   "docker_config|Docker log size capped"
   "docker|Docker installed and running"
 )
+
+WARNINGS=(reboot clock_offset disk_space open_ports)
+DISK_WARN_PERCENT=80
 
 # --- Output ------------------------------------------------------------------
 
@@ -199,6 +206,31 @@ apply_journald() {
   systemctl restart systemd-journald
 }
 
+# By default chrony only makes large corrections just after it starts. A VM that
+# was paused wakes up with the wrong time, so allow them at any time.
+CHRONY_CONF=/etc/chrony/conf.d/90-homelab.conf
+check_clock() {
+  [[ "$(timedatectl show -p NTP --value 2>/dev/null)" == yes ]] || return 1
+  [[ ! -d "${CHRONY_CONF%/*}" ]] || grep -qsx 'makestep 1 -1' "$CHRONY_CONF"
+}
+apply_clock() {
+  if [[ -d "${CHRONY_CONF%/*}" ]]; then
+    echo 'makestep 1 -1' > "$CHRONY_CONF"
+    systemctl restart chrony
+  fi
+  timedatectl set-ntp true
+}
+
+# kdump reserves RAM at boot to save a report if the kernel crashes. That is a
+# lot to give up on a small server. The memory is freed at the next reboot.
+check_crash_memory() {
+  ! packages_installed kdump-tools && ! grep -qs 'crashkernel=' /boot/grub/grub.cfg
+}
+apply_crash_memory() {
+  apt_get -y purge kdump-tools
+  update-grub
+}
+
 # --- Docker ------------------------------------------------------------------
 
 # Runs before the install, so Docker starts with it. "local" rotates logs.
@@ -239,6 +271,46 @@ EOF
   systemctl enable --now docker
 }
 
+# --- Warnings ----------------------------------------------------------------
+
+warn_reboot() {
+  if [[ -f /var/run/reboot-required ]]; then
+    echo "Reboot needed to finish updates"
+  elif check_crash_memory && [[ "$(cat /sys/kernel/kexec_crash_size 2>/dev/null || echo 0)" != 0 ]]; then
+    echo "Reboot needed to free the crash dump memory"
+  fi
+}
+
+warn_clock_offset() {
+  if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]]; then
+    echo "Clock is not synchronised yet"
+  elif command -v chronyc >/dev/null; then
+    { LC_ALL=C chronyc tracking 2>/dev/null || true; } |
+      awk '/^System time/ && $4 > 1 { printf "Clock is %.0f seconds out\n", $4 }'
+  fi
+}
+
+warn_disk_space() {
+  df --output=pcent / | awk -v max="$DISK_WARN_PERCENT" \
+    'NR == 2 && $1 + 0 >= max { print "Disk is " $1 " full" }'
+}
+
+# Lists ports open on every address, apart from SSH. Services should listen on
+# one chosen address, which matters most for Docker because it bypasses ufw.
+warn_open_ports() {
+  ss -Htulnp | awk '
+    {
+      port = $5; sub(/.*:/, "", port)
+      addr = $5; sub(/:[^:]*$/, "", addr)
+      if (addr != "0.0.0.0" && addr != "[::]" && addr != "*") next
+      if ($1 == "tcp" && port == 22) next
+      name = "unknown"
+      if (match($0, /\(\("[^"]+"/)) name = substr($0, RSTART + 3, RLENGTH - 4)
+      key = $1 "/" port
+      if (!seen[key]++) print "Port " key " (" name ") is open on all addresses"
+    }'
+}
+
 # --- Main --------------------------------------------------------------------
 
 parse_args() {
@@ -274,7 +346,7 @@ validate() {
 # Prints the report and fills MISSING with the steps that failed.
 MISSING=()
 run_checks() {
-  local step name
+  local step name message
   MISSING=()
   log "$1 on $(hostname)"
   for step in "${STEPS[@]}"; do
@@ -286,9 +358,11 @@ run_checks() {
       MISSING+=("$name")
     fi
   done
-  if [[ -f /var/run/reboot-required ]]; then
-    status "$YELLOW" "[WARN]" "Reboot needed to finish updates: sudo reboot"
-  fi
+  for name in "${WARNINGS[@]}"; do
+    while IFS= read -r message; do
+      status "$YELLOW" "[WARN]" "$message"
+    done < <("warn_$name")
+  done
   printf '\n  %d of %d OK\n' "$((${#STEPS[@]} - ${#MISSING[@]}))" "${#STEPS[@]}"
 }
 
