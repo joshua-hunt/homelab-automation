@@ -59,13 +59,19 @@ done
 
 log "Setting up $APP_DIR"
 [[ -d "$APP_DIR/.git" ]] || git clone --quiet "https://github.com/$REPO.git" "$APP_DIR"
-[[ -f "$APP_DIR/$DEPLOY_SCRIPT" ]] || die "$REPO has no $DEPLOY_SCRIPT on its main branch"
 if [[ ! -f "$APP_DIR/.env" ]]; then
   install -m 600 -o root -g root "$ENV_FILE" "$APP_DIR/.env"
 fi
 
 log "Installing $DEPLOY_COMMAND"
-install -m 755 -o root -g root "$APP_DIR/$DEPLOY_SCRIPT" "$DEPLOY_COMMAND"
+# Takes the latest version from main, without changing which commit is checked
+# out, because that records what is deployed.
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+git -C "$APP_DIR" fetch --quiet origin main
+git -C "$APP_DIR" show "origin/main:$DEPLOY_SCRIPT" > "$work/deploy" ||
+  die "$REPO has no $DEPLOY_SCRIPT on its main branch"
+install -m 755 -o root -g root "$work/deploy" "$DEPLOY_COMMAND"
 
 # --- Runner ------------------------------------------------------------------
 
@@ -74,11 +80,9 @@ id "$RUNNER" >/dev/null 2>&1 ||
   useradd --system --home-dir "$RUNNER_DIR" --shell /usr/sbin/nologin "$RUNNER"
 install -d -m 750 -o "$RUNNER" -g "$RUNNER" "$RUNNER_DIR"
 
-sudoers="$(mktemp)"
-trap 'rm -f "$sudoers"' EXIT
-echo "$RUNNER ALL=(root) NOPASSWD: $DEPLOY_COMMAND" > "$sudoers"
-visudo -cqf "$sudoers" || die "Invalid sudo rule"
-install -m 440 -o root -g root "$sudoers" "/etc/sudoers.d/deploy-$APP"
+echo "$RUNNER ALL=(root) NOPASSWD: $DEPLOY_COMMAND" > "$work/sudoers"
+visudo -cqf "$work/sudoers" || die "Invalid sudo rule"
+install -m 440 -o root -g root "$work/sudoers" "/etc/sudoers.d/deploy-$APP"
 
 if [[ -f "$RUNNER_DIR/.runner" ]]; then
   log "Runner is already registered"
