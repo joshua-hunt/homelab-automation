@@ -12,7 +12,9 @@ into the server can't reach or delete these copies.
 
 .EXAMPLE
 .\pull-backups.ps1 -Server my-server -App my-app -Install
-Does the same, then repeats it every 4 hours while you are signed in.
+Does the same, then repeats it every night at 04:30 while you are signed in, or
+as soon as the PC wakes up. Use -At to change the time. It is this PC's local
+time, so allow for a server that runs on UTC.
 #>
 [CmdletBinding()]
 param(
@@ -22,6 +24,7 @@ param(
     [string]$RemoteRoot = '/var/backups/postgres',
     [ValidateRange(1, 3650)][int]$KeepDays = 30,
     [ValidateRange(1, 8760)][int]$WarnAfterHours = 48,
+    [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')][string]$At = '04:30',
     [switch]$Install
 )
 
@@ -95,9 +98,9 @@ if ($Install) {
     $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Server {1} -App {2} -Destination "{3}" -RemoteRoot "{4}" -KeepDays {5} -WarnAfterHours {6}' -f
         $PSCommandPath, $Server, $App, $Destination, $RemoteRoot, $KeepDays, $WarnAfterHours
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 4)
+    $trigger = New-ScheduledTaskTrigger -Daily -At $At
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
     Register-ScheduledTask -TaskName "Pull backups - $App" -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-    Write-Log "Scheduled every 4 hours as 'Pull backups - $App'"
+    Write-Log "Scheduled every night at $At as 'Pull backups - $App'"
 }

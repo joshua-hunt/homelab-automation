@@ -114,7 +114,7 @@ Then copy them somewhere else. On a Windows PC with SSH key access as the `--rea
 .\scripts\pull-backups.ps1 -Server <server> -App <app> -Install
 ```
 
-This copies new backups to `Backups\<app>` in your home folder every 4 hours, and checks each file against its hash. It fails if the newest backup is over 48 hours old. Results go to `pull.log` in the same folder.
+This copies new backups to `Backups\<app>` in your home folder every night at 04:30, and checks each file against its hash. Use `-At` to change the time, which is the PC's local time. If the PC is asleep, it runs when it wakes. It fails if the newest backup is over 48 hours old. Results go to `pull.log` in the same folder.
 
 | Task | Command |
 |---|---|
