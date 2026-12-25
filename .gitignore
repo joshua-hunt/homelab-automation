@@ -1,0 +1,15 @@
+# Large downloads and VM disks
+iso/
+*.iso
+*.vdi
+
+# Secrets: never commit these
+.env
+*.key
+*.pem
+*_ed25519
+*_rsa
+
+# Filled-in autoinstall files contain a password hash
+autoinstall/*
+!autoinstall/*.example

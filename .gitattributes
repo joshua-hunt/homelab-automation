@@ -1,0 +1,4 @@
+# Bash fails on Windows (CRLF) line endings, so always keep LF
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
