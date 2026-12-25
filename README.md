@@ -6,19 +6,20 @@ Reusable scripts for setting up and hardening homelab servers.
 
 | Path | Purpose |
 |---|---|
-| `scripts/bootstrap.sh` | Takes a fresh Ubuntu Server install to a hardened Docker host |
+| `scripts/bootstrap.sh` | Sets up, hardens and checks an Ubuntu Server install as a Docker host |
 
 ## bootstrap.sh
 
-The script:
+The script checks each step below, shows what is `[OK]` or `[MISSING]`, and asks before fixing anything:
 
 - Installs updates and enables automatic security updates.
 - Limits SSH to one user with key login. Password and root logins are disabled.
 - Enables the firewall and allows inbound SSH only from the subnet you choose.
-- Ignores network redirects and caps log size.
+- Removes the user from the `lxd` group, which can amount to root access.
+- Makes sure AppArmor is on, ignores network redirects and caps log size.
 - Installs Docker Engine and Docker Compose from Docker's apt repository.
 
-It is written to be safe to run again.
+You can run it again at any time. Only missing steps are applied, followed by a second check.
 
 ### Requirements
 
@@ -33,6 +34,8 @@ It is written to be safe to run again.
 | `--user` | Yes | Existing user who will be allowed to log in over SSH |
 | `--ssh-key` | Yes | Path on the server to that user's **public** key file |
 | `--ssh-from` | Yes | IPv4 subnet allowed to connect over SSH, such as `192.168.1.0/24` |
+| `--check` | No | Report only. Exits with code 1 if anything is missing |
+| `--yes` | No | Fix missing steps without asking, for use in automation |
 
 ### Usage
 

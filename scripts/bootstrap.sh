@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 #
-# Set up and harden a fresh Ubuntu Server install as a Docker host.
-# Safe to run again: each step sets a desired state instead of appending.
+# Set up, harden and check an Ubuntu Server install as a Docker host.
 #
 #   sudo bash bootstrap.sh --user <user> --ssh-key <file.pub> --ssh-from <subnet>
+#
+#   (default)  Check everything, then ask before fixing what is missing
+#   --check    Report only. Exits 1 if anything is missing
+#   --yes      Fix without asking
+#
+# Each step is a pair: check_<step> tests the live system, apply_<step> fixes it.
+# To add a step, write both functions and add a line to STEPS.
 #
 # Language SDKs are not installed here. Builds and tests run in containers that
 # bring their own.
@@ -13,158 +19,311 @@ set -euo pipefail
 ADMIN_USER=""
 SSH_KEY_FILE=""
 SSH_FROM=""
+MODE=ask
 
-log() { printf '\n==> %s\n' "$*"; }
-die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+BASE_PACKAGES=(ca-certificates curl openssh-server ufw unattended-upgrades)
+DOCKER_PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
 
-while [[ $# -gt 0 ]]; do
-  [[ $# -ge 2 ]] || die "Missing value for $1"
-  case "$1" in
-    --user)     ADMIN_USER="$2" ;;
-    --ssh-key)  SSH_KEY_FILE="$2" ;;
-    --ssh-from) SSH_FROM="$2" ;;
-    *) die "Unknown option: $1" ;;
-  esac
-  shift 2
-done
+# Order matters: the SSH key must be in place before password login is disabled.
+STEPS=(
+  "base_packages|Base packages installed"
+  "updates|Package updates applied"
+  "auto_updates|Automatic security updates enabled"
+  "ssh_key|SSH key installed for the admin user"
+  "ssh_config|SSH limited to key login, no root"
+  "lxd_group|Admin user not in the lxd group"
+  "firewall|Firewall on, SSH allowed from chosen subnet"
+  "apparmor|AppArmor enabled"
+  "sysctl|Network redirects ignored"
+  "journald|System log size capped"
+  "docker_config|Docker log size capped"
+  "docker|Docker installed and running"
+)
 
-# --- Checks: fail before changing anything -----------------------------------
+# --- Output ------------------------------------------------------------------
 
-[[ -n "$ADMIN_USER" && "$ADMIN_USER" != root ]] || die "--user must be a non-root user"
-[[ "$SSH_FROM" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] ||
-  die "--ssh-from must be an IPv4 subnet, such as 192.168.1.0/24"
-[[ $EUID -eq 0 ]] || die "Run with sudo"
-id "$ADMIN_USER" >/dev/null 2>&1 || die "User $ADMIN_USER does not exist"
-[[ -f "$SSH_KEY_FILE" ]] || die "--ssh-key must point to a public key file"
-grep -q 'PRIVATE KEY' "$SSH_KEY_FILE" && die "That is a PRIVATE key. Use the .pub file"
-ssh-keygen -l -f "$SSH_KEY_FILE" >/dev/null || die "Not a valid SSH public key"
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' BOLD=$'\e[1m' RESET=$'\e[0m'
+else
+  RED="" GREEN="" YELLOW="" BOLD="" RESET=""
+fi
 
-. /etc/os-release
-[[ "$ID" == ubuntu ]] || die "This script only supports Ubuntu"
+log() { printf '\n%s==> %s%s\n' "$BOLD" "$*" "$RESET"; }
+warn() { printf '%sWARNING: %s%s\n' "$YELLOW" "$*" "$RESET" >&2; }
+die() { printf '%sERROR: %s%s\n' "$RED" "$*" "$RESET" >&2; exit 2; }
+status() { printf '  %s%-9s%s  %s\n' "$1" "$2" "$RESET" "$3"; }
 
-export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
-apt_get() { apt-get -o DPkg::Lock::Timeout=300 "$@"; }
+# --- Helpers -----------------------------------------------------------------
 
-# --- Updates -----------------------------------------------------------------
+apt_get() {
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+    apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
 
-log "Installing updates and base packages"
-apt_get update
-apt_get -y upgrade
-apt_get -y install ca-certificates curl openssh-server ufw unattended-upgrades
+packages_installed() {
+  local pkg state
+  for pkg in "$@"; do
+    state="$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" || return 1
+    [[ "$state" == installed ]] || return 1
+  done
+}
 
-log "Enabling automatic security updates"
-cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+# --- Packages and updates ----------------------------------------------------
+
+check_base_packages() { packages_installed "${BASE_PACKAGES[@]}"; }
+apply_base_packages() { apt_get -y install "${BASE_PACKAGES[@]}"; }
+
+check_updates() {
+  local plan
+  plan="$(LC_ALL=C apt-get -s upgrade 2>/dev/null)" || return 1
+  ! grep -q '^Inst ' <<<"$plan"
+}
+apply_updates() { apt_get -y upgrade; }
+
+check_auto_updates() {
+  local conf
+  conf="$(apt-config dump)" || return 1
+  grep -qxF 'APT::Periodic::Update-Package-Lists "1";' <<<"$conf" &&
+    grep -qxF 'APT::Periodic::Unattended-Upgrade "1";' <<<"$conf"
+}
+apply_auto_updates() {
+  cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
+}
 
-# --- SSH: keys only, no root -------------------------------------------------
+# --- SSH ---------------------------------------------------------------------
 
-log "Installing SSH key for $ADMIN_USER"
-USER_HOME="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
-USER_GROUP="$(id -gn "$ADMIN_USER")"
-AUTH_KEYS="$USER_HOME/.ssh/authorized_keys"
-install -d -m 700 -o "$ADMIN_USER" -g "$USER_GROUP" "$USER_HOME/.ssh"
-touch "$AUTH_KEYS"
-KEY="$(tr -d '\r' < "$SSH_KEY_FILE")"
-grep -qxF -- "$KEY" "$AUTH_KEYS" || printf '%s\n' "$KEY" >> "$AUTH_KEYS"
-chown "$ADMIN_USER:$USER_GROUP" "$AUTH_KEYS"
-chmod 600 "$AUTH_KEYS"
+check_ssh_key() { grep -qsF -- "$KEY_ID" "$USER_HOME/.ssh/authorized_keys"; }
+apply_ssh_key() {
+  local group keys="$USER_HOME/.ssh/authorized_keys"
+  group="$(id -gn "$ADMIN_USER")"
+  install -d -m 700 -o "$ADMIN_USER" -g "$group" "$USER_HOME/.ssh"
+  printf '%s\n' "$KEY" >> "$keys"
+  chown "$ADMIN_USER:$group" "$keys"
+  chmod 600 "$keys"
+}
 
-log "Hardening SSH"
-# sshd uses the FIRST value it reads, so 00- wins over Ubuntu's 50-cloud-init.conf.
-SSHD_CONF=/etc/ssh/sshd_config.d/00-homelab.conf
-cat > "$SSHD_CONF" <<EOF
-PermitRootLogin no
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PubkeyAuthentication yes
-AllowUsers $ADMIN_USER
-MaxAuthTries 4
-X11Forwarding no
-EOF
-mkdir -p /run/sshd
-if ! sshd -t; then
-  rm -f "$SSHD_CONF"
-  die "Invalid SSH config. Removed it, and SSH is unchanged"
-fi
-EFFECTIVE="$(sshd -T)"
-grep -qx 'passwordauthentication no' <<<"$EFFECTIVE" || die "Password login is still enabled"
-grep -qx 'permitrootlogin no' <<<"$EFFECTIVE" || die "Root login is still enabled"
-systemctl try-reload-or-restart ssh
+SSHD_SETTINGS=(
+  "PermitRootLogin no"
+  "PasswordAuthentication no"
+  "KbdInteractiveAuthentication no"
+  "PubkeyAuthentication yes"
+  "MaxAuthTries 4"
+  "X11Forwarding no"
+)
 
-log "Removing $ADMIN_USER from the lxd group"
+# Asks sshd for the settings it really uses, not just what our file says.
+check_ssh_config() {
+  local effective setting
+  mkdir -p /run/sshd  # sshd -T needs this, and it may not exist when SSH is idle
+  effective="$(sshd -T 2>/dev/null)" || return 1
+  for setting in "${SSHD_SETTINGS[@]}" "AllowUsers $ADMIN_USER"; do
+    grep -qixF -- "$setting" <<<"$effective" || return 1
+  done
+}
+apply_ssh_config() {
+  # sshd uses the FIRST value it reads, so 00- wins over 50-cloud-init.conf.
+  local conf=/etc/ssh/sshd_config.d/00-homelab.conf
+  check_ssh_key || die "No SSH key installed. Refusing to disable password login"
+  printf '%s\n' "${SSHD_SETTINGS[@]}" "AllowUsers $ADMIN_USER" > "$conf"
+  mkdir -p /run/sshd
+  if ! sshd -t; then
+    rm -f "$conf"
+    die "Invalid SSH config. Removed $conf"
+  fi
+  systemctl try-reload-or-restart ssh
+}
+
+# --- Access and firewall -----------------------------------------------------
+
 # Membership can amount to root access, and LXD isn't used here.
-if id -nG "$ADMIN_USER" | grep -qw lxd; then
-  gpasswd -d "$ADMIN_USER" lxd
-fi
+check_lxd_group() {
+  local groups
+  groups="$(id -nG "$ADMIN_USER")" || return 1
+  ! grep -qw lxd <<<"$groups"
+}
+apply_lxd_group() { gpasswd -d "$ADMIN_USER" lxd; }
 
-# --- Firewall ----------------------------------------------------------------
-
-log "Configuring firewall"
 # Docker's published ports bypass ufw. Control those with the ports: setting in
 # Compose, e.g. "<server-ip>:8080:8080", or don't publish them at all.
-ufw default deny incoming
-ufw default allow outgoing
-ufw allow from "$SSH_FROM" to any port 22 proto tcp comment 'SSH'
-ufw --force enable
+check_firewall() {
+  local rules
+  rules="$(LC_ALL=C ufw status verbose 2>/dev/null)" || return 1
+  grep -qx 'Status: active' <<<"$rules" &&
+    grep -q '^Default: deny (incoming), allow (outgoing)' <<<"$rules" &&
+    awk -v from="${SSH_FROM%/32}" \
+      '$1 == "22/tcp" && $2 == "ALLOW" && $3 == "IN" && $4 == from { found = 1 }
+       END { exit !found }' <<<"$rules"
+}
+apply_firewall() {
+  ufw default deny incoming
+  ufw default allow outgoing
+  ufw allow from "$SSH_FROM" to any port 22 proto tcp comment 'SSH'
+  ufw --force enable
+}
+
+check_apparmor() {
+  [[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" == Y ]] &&
+    systemctl is-active -q apparmor
+}
+apply_apparmor() { systemctl enable --now apparmor; }
 
 # --- Kernel and logs ---------------------------------------------------------
 
-log "Applying kernel network settings and log limits"
 # IP forwarding is deliberately left alone, because Docker needs it.
-cat > /etc/sysctl.d/90-homelab.conf <<'EOF'
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-net.ipv6.conf.all.accept_redirects = 0
-net.ipv6.conf.default.accept_redirects = 0
-EOF
-sysctl -q -p /etc/sysctl.d/90-homelab.conf
+SYSCTL_SETTINGS=(
+  net.ipv4.conf.all.accept_redirects
+  net.ipv4.conf.default.accept_redirects
+  net.ipv4.conf.all.send_redirects
+  net.ipv4.conf.default.send_redirects
+  net.ipv6.conf.all.accept_redirects
+  net.ipv6.conf.default.accept_redirects
+)
+check_sysctl() {
+  local name
+  for name in "${SYSCTL_SETTINGS[@]}"; do
+    [[ "$(sysctl -n "$name" 2>/dev/null)" == 0 ]] || return 1
+  done
+}
+apply_sysctl() {
+  printf '%s = 0\n' "${SYSCTL_SETTINGS[@]}" > /etc/sysctl.d/90-homelab.conf
+  sysctl -q -p /etc/sysctl.d/90-homelab.conf
+}
 
-install -d /etc/systemd/journald.conf.d
-cat > /etc/systemd/journald.conf.d/90-homelab.conf <<'EOF'
-[Journal]
-SystemMaxUse=200M
-EOF
-systemctl restart systemd-journald
+check_journald() { grep -qsx 'SystemMaxUse=200M' /etc/systemd/journald.conf.d/90-homelab.conf; }
+apply_journald() {
+  install -d /etc/systemd/journald.conf.d
+  printf '[Journal]\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/90-homelab.conf
+  systemctl restart systemd-journald
+}
 
 # --- Docker ------------------------------------------------------------------
 
-log "Installing Docker from Docker's apt repository"
-install -d -m 755 /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-chmod a+r /etc/apt/keyrings/docker.asc
-cat > /etc/apt/sources.list.d/docker.sources <<EOF
-Types: deb
-URIs: https://download.docker.com/linux/ubuntu
-Suites: $VERSION_CODENAME
-Components: stable
-Architectures: $(dpkg --print-architecture)
-Signed-By: /etc/apt/keyrings/docker.asc
-EOF
-
-# Written before the install, so Docker starts with it. "local" rotates logs.
-install -d /etc/docker
-if [[ ! -e /etc/docker/daemon.json ]]; then
+# Runs before the install, so Docker starts with it. "local" rotates logs.
+check_docker_config() { grep -qsE '"log-driver": *"local"' /etc/docker/daemon.json; }
+apply_docker_config() {
+  if [[ -e /etc/docker/daemon.json ]]; then
+    warn "/etc/docker/daemon.json has other settings. Add \"log-driver\": \"local\" by hand"
+    return 0
+  fi
+  install -d /etc/docker
   cat > /etc/docker/daemon.json <<'EOF'
 {
   "log-driver": "local",
   "log-opts": { "max-size": "10m", "max-file": "3" }
 }
 EOF
-fi
+  if systemctl is-active -q docker; then systemctl restart docker; fi
+}
 
-apt_get update
-apt_get -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-systemctl enable --now docker
+check_docker() {
+  packages_installed "${DOCKER_PACKAGES[@]}" &&
+    systemctl is-enabled -q docker && systemctl is-active -q docker
+}
+apply_docker() {
+  install -d -m 755 /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+  apt_get update
+  apt_get -y install "${DOCKER_PACKAGES[@]}"
+  systemctl enable --now docker
+}
 
-# --- Summary -----------------------------------------------------------------
+# --- Main --------------------------------------------------------------------
 
-log "Done: $(hostname) is set up"
-docker --version
-docker compose version
-ufw status
-[[ -f /var/run/reboot-required ]] && echo "Reboot needed: sudo reboot"
-echo "Keep this session open and test key login from a second terminal."
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --check) MODE=check; shift; continue ;;
+      --yes)   MODE=yes; shift; continue ;;
+    esac
+    [[ $# -ge 2 ]] || die "Unknown option or missing value: $1"
+    case "$1" in
+      --user)     ADMIN_USER="$2" ;;
+      --ssh-key)  SSH_KEY_FILE="$2" ;;
+      --ssh-from) SSH_FROM="$2" ;;
+      *) die "Unknown option: $1" ;;
+    esac
+    shift 2
+  done
+}
+
+validate() {
+  [[ -n "$ADMIN_USER" && "$ADMIN_USER" != root ]] || die "--user must be a non-root user"
+  [[ "$SSH_FROM" == */* ]] &&
+    python3 -c 'import ipaddress, sys; ipaddress.IPv4Network(sys.argv[1])' "$SSH_FROM" 2>/dev/null ||
+    die "--ssh-from must be an IPv4 subnet, such as 192.168.1.0/24"
+  [[ $EUID -eq 0 ]] || die "Run with sudo"
+  grep -qx 'ID=ubuntu' /etc/os-release || die "This script only supports Ubuntu"
+  id "$ADMIN_USER" >/dev/null 2>&1 || die "User $ADMIN_USER does not exist"
+  [[ -f "$SSH_KEY_FILE" ]] || die "--ssh-key must point to a public key file"
+  if grep -q 'PRIVATE KEY' "$SSH_KEY_FILE"; then die "That is a PRIVATE key. Use the .pub file"; fi
+  ssh-keygen -l -f "$SSH_KEY_FILE" >/dev/null || die "Not a valid SSH public key"
+}
+
+# Prints the report and fills MISSING with the steps that failed.
+MISSING=()
+run_checks() {
+  local step name
+  MISSING=()
+  log "$1 on $(hostname)"
+  for step in "${STEPS[@]}"; do
+    name="${step%%|*}"
+    if "check_$name"; then
+      status "$GREEN" "[OK]" "${step#*|}"
+    else
+      status "$RED" "[MISSING]" "${step#*|}"
+      MISSING+=("$name")
+    fi
+  done
+  if [[ -f /var/run/reboot-required ]]; then
+    status "$YELLOW" "[WARN]" "Reboot needed to finish updates: sudo reboot"
+  fi
+  printf '\n  %d of %d OK\n' "$((${#STEPS[@]} - ${#MISSING[@]}))" "${#STEPS[@]}"
+}
+
+main() {
+  local answer name
+  parse_args "$@"
+  validate
+  USER_HOME="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
+  KEY="$(head -n 1 "$SSH_KEY_FILE" | tr -d '\r')"
+  KEY_ID="$(awk '{ print $1, $2 }' <<<"$KEY")"  # Ignores the comment at the end
+
+  if [[ "$MODE" != check ]]; then
+    log "Refreshing package lists"
+    apt_get -qq update
+  fi
+
+  run_checks "Checking setup"
+  [[ ${#MISSING[@]} -gt 0 ]] || exit 0
+  [[ "$MODE" != check ]] || exit 1
+
+  if [[ "$MODE" == ask ]]; then
+    [[ -t 0 ]] || die "No terminal to ask on. Use --yes to fix or --check to report"
+    read -r -p "  Fix ${#MISSING[@]} missing item(s)? [y/N] " answer
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "  Nothing changed."; exit 1; }
+  fi
+
+  # Not called inside an "if", because that would make bash ignore failures.
+  for name in "${MISSING[@]}"; do
+    log "Fixing: $name"
+    "apply_$name"
+  done
+
+  run_checks "Checking again"
+  echo "  Keep this session open and test key login from a second terminal."
+  [[ ${#MISSING[@]} -eq 0 ]] || exit 1
+}
+
+main "$@"
