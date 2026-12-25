@@ -7,6 +7,7 @@ Reusable scripts for setting up and hardening homelab servers.
 | Path | Purpose |
 |---|---|
 | `scripts/bootstrap.sh` | Sets up, hardens and checks an Ubuntu Server install as a Docker host |
+| `scripts/setup-runner.sh` | Lets GitHub Actions deploy an app to a server, using a restricted runner |
 
 ## bootstrap.sh
 
@@ -68,6 +69,32 @@ Make sure `--ssh-from` includes the machine you connect from. If it doesn't, the
 ### Docker and the firewall
 
 Ports published by Docker bypass `ufw`. Bind them to a specific address in Compose, such as `<server-ip>:8080:8080`, or don't publish them.
+
+## setup-runner.sh
+
+Run this once per app, on a server that `bootstrap.sh` has set up:
+
+```bash
+sudo bash scripts/setup-runner.sh --repo <owner>/<app> --env-file <path-to-.env>
+```
+
+It asks for a runner token, which lasts one hour. Get one from the app repo's **Settings > Actions > Runners > New self-hosted runner**.
+
+| Option | Required | Description |
+|---|---|---|
+| `--repo` | Yes | GitHub repo of the app. It must be public, because the server clones it without a login |
+| `--env-file` | First time | The app's `.env` file, copied to `/opt/<app>` |
+| `--deploy-script` | No | Path to the deploy script in the app's repo. Defaults to `scripts/deploy.sh` |
+
+Each app gets its own runner and user. That user can't log in or use Docker, and its only `sudo` right is `deploy-<app>`, so one app's pipeline can't deploy another.
+
+The app's repo needs:
+
+- A deploy script that takes a commit hash. It runs as root, so it must check its input.
+- A workflow job with `runs-on: [self-hosted, deploy]` that runs `sudo /usr/local/sbin/deploy-<app> "$GITHUB_SHA"`.
+- Protection against untrusted pull requests, because a workflow can ask for any runner.
+
+Run the script again after changing the app's deploy script, because the server uses its own installed copy.
 
 ## Secrets
 
